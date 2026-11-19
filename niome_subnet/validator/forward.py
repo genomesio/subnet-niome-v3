@@ -25,6 +25,7 @@ import niome_subnet.utils.settings as config
 import numpy as np
 import os
 import random
+import secrets
 import time
 
 from niome_subnet.api import (
@@ -35,7 +36,14 @@ from niome_subnet.api import (
 )
 from niome_subnet.genomics.validation import benchmark_submission
 from niome_subnet.protocol import GenomicsTaskSynapse
-from niome_subnet.storage import SubmissionTooLarge, SubmissionTooLate, _is_transient, get_storage, submission_key
+from niome_subnet.storage import (
+    SubmissionTooLarge,
+    SubmissionTooLate,
+    _format_time,
+    _is_transient,
+    get_storage,
+    submission_key,
+)
 from niome_subnet.utils import get_miner_uids
 
 logger = logging.getLogger(__name__)
@@ -146,8 +154,13 @@ async def run_validation(self):
         cell_types = fetch_cell_types(self)
 
         # Drawn once per round: every submission is benchmarked on the same seeds.
+        # SystemRandom (the OS CSPRNG) so the draw cannot be predicted or replayed
+        # from an earlier one, unlike the `random` module's seeded Mersenne Twister.
         low, high = config.SEED_RANGE
-        seeds = random.sample(range(low, high + 1), config.SEED_COUNT)
+        seeds = secrets.SystemRandom().sample(range(low, high + 1), config.SEED_COUNT)
+        # Everything uploaded after this moment could have been tuned to the seeds,
+        # so downloads below reject submissions created or updated past it.
+        seeds_drawn_at = time.time()
         logger.info(f"Benchmarking this round on seeds {seeds}")
 
         miner_uids = get_miner_uids(self)
@@ -161,7 +174,11 @@ async def run_validation(self):
 
         for uid in miner_uids:
             try:
-                storage.download_file(submission_key(uid), config.MINER_SUBMISSION_PATH)
+                storage.download_file(
+                    submission_key(uid),
+                    config.MINER_SUBMISSION_PATH,
+                    not_after=seeds_drawn_at,
+                )
                 miner_score = benchmark_submission(cell_types, uid, seeds)
                 with open(config.MINER_SUBMISSION_PATH) as f:
                     scored_submissions[uid] = json.load(f)
@@ -194,6 +211,9 @@ async def run_validation(self):
         if len(valid_scores) > 0:
             upload_final_submissions_to_server(self, valid_scores, scored_submissions)
         logger.info("Finished validation.")
+        logger.info(
+            f"Seeds used this round (drawn at {_format_time(seeds_drawn_at)}): {seeds}"
+        )
 
         # Sent to the server after scoring so the leaderboard can show which seeds
         report_round_seeds(self, self.task_id or task.id, seeds)

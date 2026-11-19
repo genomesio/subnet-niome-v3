@@ -12,7 +12,7 @@ no credentials and only accepts content for the one file it was opened for.
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache, wraps
 
 import boto3
@@ -50,8 +50,15 @@ class S3Storage:
             raise SubmissionTooLarge(f"{key} is {obj['ContentLength']} bytes")
         return obj
 
-    def download_file(self, key: str, path: str) -> None:
+    def download_file(self, key: str, path: str, not_after: float | None = None) -> None:
         obj = self._get_capped_object(key)
+        try:
+            # S3 has no separate creation time: a PUT sets LastModified, so it covers
+            # both "created after" and "updated after".
+            _check_not_after(key, None, obj["LastModified"].timestamp(), not_after)
+        except SubmissionTooLate:
+            obj["Body"].close()
+            raise
         with open(path, "wb") as f:
             _copy_capped(obj["Body"].iter_chunks(1024 * 1024), f, key)
 
@@ -139,6 +146,29 @@ def _parse_drive_time(value: str) -> float:
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
+def _format_time(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+
+
+def _check_not_after(key: str, created: float | None, modified: float | None,
+                     not_after: float | None) -> None:
+    """Reject a submission created or last updated after `not_after` (unix seconds).
+
+    Callers pass the moment the round's seeds were drawn, so a miner cannot upload
+    (or re-upload) a submission once it could have learned which seeds it is scored on.
+    Note the timestamps come from the storage backend's clock, so a validator whose
+    clock runs behind the backend's can reject submissions that were in fact on time.
+    """
+    if not_after is None:
+        return
+    for label, ts in (("created", created), ("last updated", modified)):
+        if ts is not None and ts > not_after:
+            raise SubmissionTooLate(
+                f"{key} was {label} at {_format_time(ts)}, after this round's seeds "
+                f"were drawn at {_format_time(not_after)}"
+            )
+
+
 class GoogleDriveStorage:
     """Maps S3-style keys ("niome/12.json") to a folder tree under GOOGLE_DRIVE_ROOT_FOLDER_ID.
 
@@ -147,7 +177,9 @@ class GoogleDriveStorage:
       - every new upload URL is for a freshly created file, so URLs handed out
         in earlier rounds point at deleted files and stop working;
       - the file records its upload deadline, and download_file() rejects it
-        if it was modified after that deadline.
+        if it was modified after that deadline;
+      - download_file(not_after=...) additionally rejects a file created or
+        modified after the round's seeds were drawn.
     """
     name = "gdrive"
 
@@ -176,7 +208,7 @@ class GoogleDriveStorage:
             query += f" and mimeType = '{mime_type}'"
         resp = self._request("GET", DRIVE_API, params={
             "q": query,
-            "fields": "files(id, size, modifiedTime, appProperties)",
+            "fields": "files(id, size, createdTime, modifiedTime, appProperties)",
             "orderBy": "modifiedTime desc",
             "includeItemsFromAllDrives": "true",
         })
@@ -242,12 +274,19 @@ class GoogleDriveStorage:
             raise SubmissionTooLarge(f"{key} is {size} bytes")
 
     @_retry_transient
-    def download_file(self, key: str, path: str) -> None:
+    def download_file(self, key: str, path: str, not_after: float | None = None) -> None:
         file = self._find_file(key)
         self._check_size(file, key)
         deadline = (file.get("appProperties") or {}).get(DEADLINE_PROPERTY)
         if deadline and _parse_drive_time(file["modifiedTime"]) > int(deadline):
             raise SubmissionTooLate(f"{key} was uploaded after its deadline")
+        created = file.get("createdTime")
+        _check_not_after(
+            key,
+            _parse_drive_time(created) if created else None,
+            _parse_drive_time(file["modifiedTime"]),
+            not_after,
+        )
 
         resp = self._request("GET", f"{DRIVE_API}/{file['id']}", params={"alt": "media"}, stream=True)
         with open(path, "wb") as f:
